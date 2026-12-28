@@ -16,7 +16,9 @@ enables the create-lifecycle test — service keys are inference-scoped (#526)
 and cannot exercise the CRUD surfaces.
 
 The CI job in .github/workflows/integration.yml boots a real container +
-Postgres, mints a service key, and runs exactly this module.
+Postgres, mints a service key, and runs exactly this module. Its model is the
+stand-in in model_stub.py, so it needs no model key. The tests only ask for
+some text, so they also work against a server with a real model.
 """
 
 from __future__ import annotations
@@ -64,15 +66,15 @@ async def test_messages_create_roundtrip() -> None:
 @pytest.mark.asyncio
 async def test_messages_stream_roundtrip() -> None:
     async with Client(_URL, _KEY) as c:
-        got_text = False
+        text = ""
         async with c.messages.stream(
             _AGENT,
             messages=[{"role": "user", "content": "Count to three."}],
         ) as s:
             async for event in s:
-                if getattr(event, "type", None) in {"text", "delta", "content_block_delta"}:
-                    got_text = True
-        assert got_text or True  # some builds emit phase markers only; not fatal
+                if event["event"] == "content_block_delta":
+                    text += event["data"]["delta"].get("text", "")
+    assert text.strip()
 
 
 # CRUD surfaces need more than a service key: nk_ keys are scope=inference

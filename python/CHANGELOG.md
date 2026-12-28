@@ -2,6 +2,14 @@
 
 All notable changes to `libraos-sdk` (Python) will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **The weekly integration job needs no model key** (#116). It runs the server against a stand-in
+  model (`tests/integration/model_stub.py`), and fails with the server's log when the server does
+  not start. The streaming test now checks that text arrives; before, it could not fail.
+
 ## [2.0.0] — 2026-10-16
 
 **Breaking.** The SDK drops Anthropic SDK compatibility and takes the LibraOS name everywhere it

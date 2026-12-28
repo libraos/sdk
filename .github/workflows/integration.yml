@@ -5,9 +5,9 @@ name: Integration (live server)
 # the check that would have caught the `model is required` 400 (#73) that
 # mock-transport unit tests structurally cannot.
 #
-# Runs on a weekly schedule and on demand. The image tag and an
-# OpenAI-compatible LLM endpoint/key are workflow inputs / repo secrets so the
-# job can point at whatever gateway CI has access to.
+# Runs on a weekly schedule and on demand; the image is a workflow input. The
+# model is a stand-in (python/tests/integration/model_stub.py), so the job needs
+# no model key and no repository secret, and runs in a fork too.
 
 on:
   workflow_dispatch:
@@ -44,35 +44,64 @@ jobs:
       - name: Install SDK + pytest
         run: pip install -e python && pip install pytest pytest-asyncio
 
+      - name: Start the stand-in model
+        run: |
+          nohup python python/tests/integration/model_stub.py --port 9999 > "$RUNNER_TEMP/model.log" 2>&1 &
+          for _ in $(seq 1 20); do
+            curl -sf http://127.0.0.1:9999/v1/models && exit 0
+            sleep 0.5
+          done
+          echo "::error::The stand-in model did not start"
+          cat "$RUNNER_TEMP/model.log"
+          exit 1
+
       - name: Boot Libra OS
+        id: boot
         env:
           IMAGE: ${{ inputs.image || 'ghcr.io/libraos/libraos:latest' }}
-          OPENAI_API_KEY: ${{ secrets.CI_LLM_API_KEY }}
-          OPENAI_API_BASE: ${{ secrets.CI_LLM_API_BASE }}
-          OPENAI_MODEL: ${{ secrets.CI_LLM_MODEL }}
         run: |
+          # The server wants a model key; the stand-in takes any value.
           docker run -d --name libraos --network host --ulimit memlock=-1 \
             -e LIBRA_OS_PUBLIC_URL=http://localhost:8900 \
             -e LIBRA_OS_DATABASE_URL='postgresql://libraos:libraos@localhost:5432/libraos?sslmode=disable' \
             -e LIBRA_OS_JWT_SECRET=ci-integration-jwt-secret-strong-2026 \
             -e LIBRA_OS_ADMIN_EMAIL=ci@test.local -e LIBRA_OS_ADMIN_PASSWORD='Ci-Test-2026-strong!' \
-            -e OPENAI_API_KEY="$OPENAI_API_KEY" -e OPENAI_API_BASE="$OPENAI_API_BASE" -e OPENAI_MODEL="$OPENAI_MODEL" \
+            -e OPENAI_API_KEY=stub -e OPENAI_API_BASE=http://127.0.0.1:9999/v1 -e OPENAI_MODEL=stub \
             "$IMAGE"
-          for i in $(seq 1 30); do
-            curl -sf http://localhost:8900/api/version && break || sleep 2
+          reason="did not answer in time"
+          for _ in $(seq 1 30); do
+            curl -sf --max-time 5 http://localhost:8900/api/version && exit 0
+            if [ "$(docker inspect -f '{{.State.Running}}' libraos)" != true ]; then
+              reason="stopped"
+              break
+            fi
+            sleep 2
           done
+          echo "::error::The Libra OS server $reason; its log follows"
+          docker logs libraos 2>&1
+          exit 1
 
       - name: Mint a service key
         id: key
         run: |
-          JWT=$(curl -s -X POST http://localhost:8900/api/auth/login \
+          # A refused request fails the step and shows the server's answer.
+          ANSWER=$(curl -sS --fail-with-body -X POST http://localhost:8900/api/auth/login \
             -H 'Content-Type: application/json' \
-            -d '{"email":"ci@test.local","password":"Ci-Test-2026-strong!"}' \
-            | python -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')
-          KEY=$(curl -s -X POST http://localhost:8900/api/service-keys \
+            -d '{"email":"ci@test.local","password":"Ci-Test-2026-strong!"}') \
+            || { echo "::error::The login was refused"; echo "$ANSWER"; exit 1; }
+          JWT=$(python -c 'import json,sys;print(json.load(sys.stdin)["access_token"])' <<< "$ANSWER")
+          echo "::add-mask::$JWT"
+          ANSWER=$(curl -sS --fail-with-body -X POST http://localhost:8900/api/service-keys \
             -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
-            -d '{"name":"ci-integration"}' \
-            | python -c 'import json,sys;print(json.load(sys.stdin)["secret"])')
+            -d '{"name":"ci-integration"}') \
+            || { echo "::error::The service key was refused"; echo "$ANSWER"; exit 1; }
+          KEY=$(python -c 'import json,sys;print(json.load(sys.stdin)["secret"])' <<< "$ANSWER")
+          echo "::add-mask::$KEY"
+          # Without both values the tests would be skipped and the job would pass.
+          if [ -z "$JWT" ] || [ -z "$KEY" ]; then
+            echo "::error::The server answered with an empty token or key"
+            exit 1
+          fi
           echo "key=$KEY" >> "$GITHUB_OUTPUT"
           # The lifecycle test needs the admin JWT too: service keys are
           # inference-scoped (#526) and 403 on /v1/agents + /v1/managed/*.
@@ -85,6 +114,10 @@ jobs:
           LIBRA_OS_ADMIN_TOKEN: ${{ steps.key.outputs.jwt }}
         run: cd python && pytest tests/integration -v -m integration
 
-      - name: Server logs on failure
-        if: failure()
-        run: docker logs libraos 2>&1 | tail -50
+      # A failed boot has already printed the server's log.
+      - name: Logs on failure
+        if: failure() && steps.boot.outcome == 'success'
+        run: |
+          docker logs libraos 2>&1 | tail -50
+          echo "--- stand-in model"
+          tail -50 "$RUNNER_TEMP/model.log"
